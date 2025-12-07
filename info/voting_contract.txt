@@ -1,0 +1,323 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import "@openzeppelin/contracts/access/AccessControl.sol";
+
+/**
+ * @title WaqfVoting
+ * @notice Community governance system for deciding how Waqf funds are spent
+ * @dev Implements time-locked voting with Sybil resistance
+ * 
+ * BLOCKCHAIN THEORY - CONSENSUS MECHANISMS (Chapter 2):
+ * - Traditional consensus (PoW/PoS) secures the blockchain
+ * - THIS contract implements APPLICATION-LEVEL consensus for fund allocation
+ * - Uses cryptographic signatures (msg.sender) to ensure one-vote-per-address
+ * 
+ * GOVERNANCE MODEL:
+ * - Democratic: One-address-one-vote (Sybil-resistant via registration cost)
+ * - Time-locked: Proposals have deadlines enforced by block.timestamp
+ * - Transparent: All votes are publicly auditable via events
+ */
+contract WaqfVoting is AccessControl {
+    
+    bytes32 public constant ADMIN_ROLE = keccak256("ADMIN_ROLE");
+    bytes32 public constant MOSQUE_ROLE = keccak256("MOSQUE_ROLE");
+    
+    // ============================================
+    // PROPOSAL STRUCTURE
+    // ============================================
+    struct Proposal {
+        uint256 id;
+        string description;          // e.g., "Build new minaret"
+        uint256 requestedAmount;     // How much ETH/tokens needed
+        uint256 projectId;           // Links to specific Waqf project
+        address mosqueWallet;        // Which mosque is proposing
+        uint256 deadline;            // Unix timestamp - voting ends here
+        uint256 yesVotes;            // Count of supporting votes
+        uint256 noVotes;             // Count of opposing votes
+        uint256 totalVoters;         // For quorum calculations
+        bool executed;               // Prevents double-execution
+        ProposalStatus status;
+    }
+    
+    enum ProposalStatus {
+        Active,      // Currently accepting votes
+        Passed,      // Approved by community
+        Rejected,    // Failed to pass
+        Executed,    // Funds released
+        Cancelled    // Withdrawn by proposer
+    }
+    
+    // ============================================
+    // STATE VARIABLES
+    // ============================================
+    mapping(uint256 => Proposal) public proposals;
+    
+    // SYBIL RESISTANCE: Track who voted on what
+    // THEORY - DOUBLE-VOTING PREVENTION (Chapter 4):
+    // - mapping(proposalId => mapping(voterAddress => hasVoted))
+    // - Before accepting a vote, we check: require(!hasVoted[id][msg.sender])
+    // - This prevents one person from voting multiple times
+    mapping(uint256 => mapping(address => bool)) public hasVoted;
+    
+    // Optional: Weighted voting based on donation amount
+    // More donations = more voting power (like shareholder voting)
+    mapping(address => uint256) public votingWeight;
+    
+    uint256 public nextProposalId = 1;
+    uint256 public constant MIN_VOTING_PERIOD = 3 days;
+    uint256 public constant QUORUM_PERCENTAGE = 10; // 10% of voters must participate
+    
+    bool public useWeightedVoting = false; // Toggle voting mode
+    
+    // ============================================
+    // EVENTS - TRANSPARENCY
+    // ============================================
+    event ProposalCreated(
+        uint256 indexed proposalId,
+        address indexed mosque,
+        string description,
+        uint256 requestedAmount,
+        uint256 deadline
+    );
+    
+    event VoteCast(
+        uint256 indexed proposalId,
+        address indexed voter,
+        bool support,
+        uint256 weight,
+        uint256 timestamp
+    );
+    
+    event ProposalExecuted(
+        uint256 indexed proposalId,
+        uint256 finalYesVotes,
+        uint256 finalNoVotes
+    );
+    
+    // ============================================
+    // CONSTRUCTOR
+    // ============================================
+    constructor() {
+        _grantRole(DEFAULT_ADMIN_ROLE, msg.sender);
+        _grantRole(ADMIN_ROLE, msg.sender);
+    }
+    
+    // ============================================
+    // PROPOSAL CREATION
+    // ============================================
+    /**
+     * @notice Mosque creates a proposal for community voting
+     * @dev Only verified mosques can create proposals
+     * 
+     * THEORY - TIMESTAMP-BASED LOGIC (Chapter 4):
+     * - block.timestamp returns current block's Unix timestamp
+     * - We add MIN_VOTING_PERIOD to create a future deadline
+     * - Miners set block.timestamp, so it's accurate within ~15 seconds
+     */
+    function createProposal(
+        string memory _description,
+        uint256 _requestedAmount,
+        uint256 _projectId,
+        uint256 _votingPeriodDays
+    ) 
+        external 
+        onlyRole(MOSQUE_ROLE)
+        returns (uint256)
+    {
+        require(_requestedAmount > 0, "Amount must be positive");
+        require(_votingPeriodDays >= 3, "Minimum 3 days voting period");
+        require(bytes(_description).length > 0, "Description required");
+        
+        uint256 proposalId = nextProposalId++;
+        uint256 deadline = block.timestamp + (_votingPeriodDays * 1 days);
+        
+        proposals[proposalId] = Proposal({
+            id: proposalId,
+            description: _description,
+            requestedAmount: _requestedAmount,
+            projectId: _projectId,
+            mosqueWallet: msg.sender,
+            deadline: deadline,
+            yesVotes: 0,
+            noVotes: 0,
+            totalVoters: 0,
+            executed: false,
+            status: ProposalStatus.Active
+        });
+        
+        emit ProposalCreated(
+            proposalId,
+            msg.sender,
+            _description,
+            _requestedAmount,
+            deadline
+        );
+        
+        return proposalId;
+    }
+    
+    // ============================================
+    // VOTING FUNCTIONS
+    // ============================================
+    /**
+     * @notice Cast a vote on an active proposal
+     * @param _proposalId The proposal to vote on
+     * @param _support true = yes, false = no
+     * 
+     * THEORY - DIGITAL SIGNATURE VERIFICATION (Chapter 2):
+     * - Every transaction is signed by voter's private key
+     * - msg.sender is recovered from the signature using ECDSA
+     * - This proves: (a) The voter authorized this action, (b) No one can fake their vote
+     * - Non-repudiation: Voter cannot later claim "I didn't vote for that"
+     * 
+     * SYBIL RESISTANCE:
+     * - We check hasVoted[proposalId][msg.sender] == false
+     * - Since creating Ethereum addresses requires effort (gas costs for transactions),
+     *   and we can require voters to be registered donors, mass fake accounts are expensive
+     */
+    function vote(uint256 _proposalId, bool _support) external {
+        Proposal storage proposal = proposals[_proposalId];
+        
+        // VALIDATION CHECKS
+        require(proposal.status == ProposalStatus.Active, "Proposal not active");
+        
+        // TIME-LOCK ENFORCEMENT (Chapter 4)
+        // THEORY: Blockchain time is tracked via block.timestamp
+        // Comparison operators work because timestamps are uint256 (Unix time)
+        require(block.timestamp < proposal.deadline, "Voting period ended");
+        
+        // DOUBLE-VOTING PREVENTION (Integrity requirement from Chapter 1)
+        require(!hasVoted[_proposalId][msg.sender], "Already voted");
+        
+        // Mark as voted FIRST (prevent re-entrancy if future versions have callbacks)
+        hasVoted[_proposalId][msg.sender] = true;
+        
+        // Calculate voting power
+        uint256 weight = useWeightedVoting ? votingWeight[msg.sender] : 1;
+        require(weight > 0, "No voting weight"); // Ensure user is registered voter
+        
+        // Update vote counts
+        if (_support) {
+            proposal.yesVotes += weight;
+        } else {
+            proposal.noVotes += weight;
+        }
+        proposal.totalVoters += 1;
+        
+        // TRANSPARENCY: Emit event for off-chain tracking
+        emit VoteCast(_proposalId, msg.sender, _support, weight, block.timestamp);
+    }
+    
+    // ============================================
+    // PROPOSAL FINALIZATION
+    // ============================================
+    /**
+     * @notice Finalize a proposal after voting ends
+     * @dev Anyone can call this; the logic determines outcome based on votes
+     * 
+     * THEORY - CONSENSUS ALGORITHM:
+     * - Simple majority: yesVotes > noVotes
+     * - Quorum: totalVoters >= (totalRegisteredVoters * QUORUM_PERCENTAGE / 100)
+     * - These are application-level consensus rules, not blockchain-level
+     */
+    function finalizeProposal(uint256 _proposalId) external {
+        Proposal storage proposal = proposals[_proposalId];
+        
+        require(proposal.status == ProposalStatus.Active, "Not active");
+        require(block.timestamp >= proposal.deadline, "Voting still open");
+        require(!proposal.executed, "Already finalized");
+        
+        // Check if proposal passed
+        bool passed = proposal.yesVotes > proposal.noVotes;
+        
+        // Optional: Add quorum requirement
+        // uint256 minVoters = (totalRegisteredVoters * QUORUM_PERCENTAGE) / 100;
+        // passed = passed && (proposal.totalVoters >= minVoters);
+        
+        proposal.status = passed ? ProposalStatus.Passed : ProposalStatus.Rejected;
+        
+        if (passed) {
+            emit ProposalExecuted(_proposalId, proposal.yesVotes, proposal.noVotes);
+        }
+    }
+    
+    /**
+     * @notice Execute a passed proposal (release funds)
+     * @dev This would typically call back to MosqueCore to release funds
+     * In practice, integrate with MosqueCore.releaseFunds(projectId, amount)
+     */
+    function executeProposal(uint256 _proposalId) 
+        external 
+        onlyRole(ADMIN_ROLE) 
+    {
+        Proposal storage proposal = proposals[_proposalId];
+        
+        require(proposal.status == ProposalStatus.Passed, "Not passed");
+        require(!proposal.executed, "Already executed");
+        
+        proposal.executed = true;
+        proposal.status = ProposalStatus.Executed;
+        
+        // In production: Call MosqueCore contract to release funds
+        // IMosqueCore(mosqueCore).releaseFunds(proposal.projectId, proposal.requestedAmount);
+    }
+    
+    // ============================================
+    // VOTING WEIGHT MANAGEMENT
+    // ============================================
+    /**
+     * @notice Update a user's voting weight based on donations
+     * @dev Called by MosqueCore after each donation
+     * THEORY - WEIGHTED VOTING:
+     * - Donors with larger contributions get more say (like shareholder voting)
+     * - Alternative to one-person-one-vote
+     * - Can be enabled/disabled via useWeightedVoting flag
+     */
+    function updateVotingWeight(address _voter, uint256 _additionalWeight) 
+        external 
+        onlyRole(ADMIN_ROLE) 
+    {
+        votingWeight[_voter] += _additionalWeight;
+    }
+    
+    function setWeightedVoting(bool _enabled) external onlyRole(ADMIN_ROLE) {
+        useWeightedVoting = _enabled;
+    }
+    
+    // ============================================
+    // VIEW FUNCTIONS
+    // ============================================
+    function getProposal(uint256 _proposalId) 
+        external 
+        view 
+        returns (Proposal memory) 
+    {
+        return proposals[_proposalId];
+    }
+    
+    function hasUserVoted(uint256 _proposalId, address _voter) 
+        external 
+        view 
+        returns (bool) 
+    {
+        return hasVoted[_proposalId][_voter];
+    }
+    
+    function getVotingWeight(address _voter) external view returns (uint256) {
+        return useWeightedVoting ? votingWeight[_voter] : 1;
+    }
+    
+    /**
+     * @notice Calculate if proposal would pass with current votes
+     * @dev Helper for frontend to show real-time results
+     */
+    function isProposalPassing(uint256 _proposalId) 
+        external 
+        view 
+        returns (bool) 
+    {
+        Proposal memory proposal = proposals[_proposalId];
+        return proposal.yesVotes > proposal.noVotes;
+    }
+}

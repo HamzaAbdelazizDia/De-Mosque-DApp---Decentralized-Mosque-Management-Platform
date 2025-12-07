@@ -1,0 +1,557 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.20;
+
+import "@openzeppelin/contracts/access/AccessControl.sol";
+import "@openzeppelin/contracts/security/ReentrancyGuard.sol";
+import "@openzeppelin/contracts/security/Pausable.sol";
+
+/**
+ * @title MosqueCore
+ * @notice Decentralized Mosque Management Platform - Core Contract
+ * @dev Implements the "Algerian Bridge" pattern for fiat-to-crypto donations
+ * 
+ * BLOCKCHAIN FOUNDATIONS (Chapter 2 - BC_chapter2.pdf):
+ * - Immutability: All donations/withdrawals create permanent records via events
+ * - Decentralization: No single party controls the ledger; it's distributed across P2P nodes
+ * - Trustlessness: Smart contracts replace traditional intermediaries (banks/admins)
+ * 
+ * CRYPTOGRAPHIC SECURITY (Chapter 2):
+ * - Digital Signatures: Every transaction is signed by msg.sender's private key
+ * - Hashing: Keccak-256 used for generating unique IDs and verifying data integrity
+ * - Non-repudiation: Users cannot deny transactions; signatures prove authenticity
+ */
+contract MosqueCore is AccessControl, ReentrancyGuard, Pausable {
+    
+    // ============================================
+    // ROLE DEFINITIONS - ACCESS CONTROL (Chapter 4)
+    // ============================================
+    // THEORY: Role-Based Access Control (RBAC) prevents unauthorized state changes
+    // Each role is a bytes32 hash - only accounts with the role can execute restricted functions
+    bytes32 public constant ADMIN_ROLE = keccak256("ADMIN_ROLE");
+    bytes32 public constant AGENT_ROLE = keccak256("AGENT_ROLE"); // The bridge between fiat and crypto
+    bytes32 public constant MOSQUE_ROLE = keccak256("MOSQUE_ROLE");
+    
+    // ============================================
+    // STATE VARIABLES - THE BLOCKCHAIN "STATE" (Chapter 3)
+    // ============================================
+    // THEORY: State variables are stored in the blockchain's permanent storage
+    // Each write operation costs GAS (computational fee paid to miners/validators)
+    
+    struct MosqueProfile {
+        string name;
+        string location;
+        string ccpNumber;        // Algerian CCP account for fiat withdrawals
+        address mosqueWallet;    // The mosque's Ethereum address (derived from public key)
+        bool isVerified;         // Admin-approved status
+        uint256 totalReceived;   // Lifetime donations (transparency metric)
+        uint256 totalWithdrawn;  // Lifetime withdrawals (accountability metric)
+    }
+    
+    struct Donation {
+        address donor;           // PUBLIC ADDRESS (Chapter 3) - derived from donor's public key
+        uint256 amount;          // In wei (1 ETH = 10^18 wei)
+        uint256 timestamp;       // Block timestamp - immutable time record
+        uint256 projectId;       // Links to specific Waqf project
+        bool isFiatBridged;      // True if donated via BaridiMob->Agent->Contract flow
+    }
+    
+    struct WithdrawalRequest {
+        uint256 id;
+        address mosqueWallet;
+        uint256 amount;
+        uint256 requestTime;
+        uint256 confirmationTime;
+        string fiatProofHash;    // Hash of the BaridiMob transfer receipt
+        WithdrawalStatus status;
+    }
+    
+    enum WithdrawalStatus {
+        Pending,           // Mosque requested, waiting for agent
+        AgentConfirmed,    // Agent claims they sent DZD
+        Finalized,         // Agent reimbursed after dispute window
+        Disputed,          // Mosque claims they didn't receive fiat
+        Cancelled
+    }
+    
+    // ============================================
+    // MAPPINGS - EFFICIENT KEY-VALUE STORAGE
+    // ============================================
+    // THEORY: Mappings provide O(1) lookup time using Keccak-256 hash of the key
+    mapping(address => MosqueProfile) public mosques;
+    mapping(uint256 => WithdrawalRequest) public withdrawals;
+    mapping(address => bool) public registeredMosques;
+    
+    // Track donations per project for transparency
+    mapping(uint256 => uint256) public projectBalances;
+    mapping(uint256 => Donation[]) public projectDonations;
+    
+    // Agent's locked balance (fiat they fronted, awaiting reimbursement)
+    mapping(address => uint256) public agentLockedFunds;
+    
+    uint256 public nextWithdrawalId = 1;
+    uint256 public constant DISPUTE_WINDOW = 24 hours; // Time-lock for safety
+    uint256 public constant AGENT_FEE_BPS = 200; // 2% fee (200 basis points)
+    
+    // ============================================
+    // EVENTS - TRANSPARENCY & OFF-CHAIN MONITORING (Chapter 4)
+    // ============================================
+    // THEORY: Events emit data to the blockchain's transaction logs
+    // They are NOT stored in contract state (gas-efficient) but are permanently queryable
+    // Off-chain applications (React frontend, Agent bots) listen for these events
+    
+    event MosqueRegistered(
+        address indexed mosqueWallet,
+        string name,
+        string location
+    );
+    
+    // IMMUTABILITY: This event creates a permanent, auditable record of every donation
+    event DonationReceived(
+        address indexed donor,
+        address indexed mosqueWallet,
+        uint256 amount,
+        uint256 projectId,
+        uint256 timestamp,
+        bool isFiatBridged
+    );
+    
+    event MosqueVerified(address indexed mosqueWallet, address indexed verifier);
+    
+    // CRITICAL: Agent monitors this event to know when to send fiat
+    event WithdrawalRequested(
+        uint256 indexed withdrawalId,
+        address indexed mosqueWallet,
+        uint256 amount,
+        uint256 timestamp
+    );
+    
+    event FiatTransferConfirmed(
+        uint256 indexed withdrawalId,
+        address indexed agent,
+        string proofHash,
+        uint256 timestamp
+    );
+    
+    event WithdrawalFinalized(
+        uint256 indexed withdrawalId,
+        address indexed agent,
+        uint256 agentReimbursement
+    );
+    
+    event WithdrawalDisputed(
+        uint256 indexed withdrawalId,
+        address indexed mosque,
+        string reason
+    );
+    
+    // ============================================
+    // CONSTRUCTOR - INITIAL STATE SETUP
+    // ============================================
+    constructor() {
+        // THEORY: msg.sender in constructor is the deployer's address
+        // We grant them ADMIN_ROLE, making them the initial trusted party
+        _grantRole(DEFAULT_ADMIN_ROLE, msg.sender);
+        _grantRole(ADMIN_ROLE, msg.sender);
+    }
+    
+    // ============================================
+    // MODIFIERS - REUSABLE VALIDATION LOGIC (Chapter 4)
+    // ============================================
+    // THEORY: Modifiers act as "guards" that run before function execution
+    // They use require() to enforce conditions, reverting if checks fail
+    
+    modifier onlyVerifiedMosque() {
+        require(
+            registeredMosques[msg.sender] && mosques[msg.sender].isVerified,
+            "Not a verified mosque"
+        );
+        _;
+    }
+    
+    modifier mosqueExists(address _mosque) {
+        require(registeredMosques[_mosque], "Mosque not registered");
+        _;
+    }
+    
+    // ============================================
+    // MOSQUE REGISTRATION FUNCTIONS
+    // ============================================
+    
+    /**
+     * @notice Register a new mosque on the platform
+     * @dev Anyone can register, but verification requires ADMIN approval
+     * THEORY - DIGITAL SIGNATURES (Chapter 2):
+     * - msg.sender is authenticated via the transaction's digital signature
+     * - The signature proves the caller controls the private key of their address
+     * - This prevents impersonation attacks
+     */
+    function registerMosque(
+        string memory _name,
+        string memory _location,
+        string memory _ccpNumber
+    ) external whenNotPaused {
+        require(!registeredMosques[msg.sender], "Mosque already registered");
+        require(bytes(_name).length > 0, "Name required");
+        require(bytes(_ccpNumber).length > 0, "CCP number required");
+        
+        // THEORY: We store msg.sender as the mosque's identity
+        // This links the mosque to a specific Ethereum address (public key hash)
+        mosques[msg.sender] = MosqueProfile({
+            name: _name,
+            location: _location,
+            ccpNumber: _ccpNumber,
+            mosqueWallet: msg.sender,
+            isVerified: false,
+            totalReceived: 0,
+            totalWithdrawn: 0
+        });
+        
+        registeredMosques[msg.sender] = true;
+        
+        // Grant MOSQUE_ROLE for future permissioned functions
+        _grantRole(MOSQUE_ROLE, msg.sender);
+        
+        emit MosqueRegistered(msg.sender, _name, _location);
+    }
+    
+    /**
+     * @notice Admin verifies a mosque after checking physical documents
+     * @dev Only ADMIN_ROLE can call this (Access Control)
+     * THEORY - ACCESS CONTROL:
+     * - onlyRole modifier checks if msg.sender has ADMIN_ROLE
+     * - This prevents arbitrary users from verifying themselves
+     */
+    function verifyMosque(address _mosque) 
+        external 
+        onlyRole(ADMIN_ROLE) 
+        mosqueExists(_mosque) 
+    {
+        require(!mosques[_mosque].isVerified, "Already verified");
+        mosques[_mosque].isVerified = true;
+        
+        emit MosqueVerified(_mosque, msg.sender);
+    }
+    
+    // ============================================
+    // DONATION FUNCTIONS - THE CORE VALUE TRANSFER
+    // ============================================
+    
+    /**
+     * @notice Direct crypto donation (user has ETH and sends it on-chain)
+     * @dev payable allows function to receive ETH via msg.value
+     * THEORY - NATIVE CRYPTOCURRENCY TRANSFER (Chapter 3):
+     * - msg.value is the amount of ETH (in wei) sent with the transaction
+     * - The ETH is automatically added to address(this).balance
+     * - This is a trustless transfer; no intermediary can steal the funds
+     */
+    function donate(address _mosque, uint256 _projectId) 
+        external 
+        payable 
+        whenNotPaused 
+        mosqueExists(_mosque) 
+    {
+        require(msg.value > 0, "Must send ETH");
+        require(mosques[_mosque].isVerified, "Mosque not verified");
+        
+        // Update state BEFORE external calls (Checks-Effects-Interactions pattern)
+        projectBalances[_projectId] += msg.value;
+        mosques[_mosque].totalReceived += msg.value;
+        
+        // Store donation record for transparency
+        projectDonations[_projectId].push(Donation({
+            donor: msg.sender,
+            amount: msg.value,
+            timestamp: block.timestamp, // THEORY: block.timestamp is set by miners
+            projectId: _projectId,
+            isFiatBridged: false
+        }));
+        
+        // TRANSPARENCY: Emit event so anyone can verify this donation on blockchain explorers
+        emit DonationReceived(
+            msg.sender,
+            _mosque,
+            msg.value,
+            _projectId,
+            block.timestamp,
+            false
+        );
+    }
+    
+    /**
+     * @notice THE ALGERIAN BRIDGE - Fiat donation via trusted agent
+     * @dev This is the core innovation for regions without direct crypto banking
+     * 
+     * WORKFLOW:
+     * 1. User sends 5000 DZD via BaridiMob to Agent's CCP account
+     * 2. Agent verifies the fiat payment off-chain
+     * 3. Agent calls this function, spending their own ETH to credit the user's donation
+     * 4. Agent gets reimbursed later when mosque withdraws
+     * 
+     * THEORY - ORACLE PROBLEM (Chapter 4):
+     * - Blockchains cannot directly access off-chain data (fiat bank transactions)
+     * - We use a "trusted agent" as a human oracle to bridge the two worlds
+     * - The agent's AGENT_ROLE is granted by ADMIN after vetting (reputation system)
+     */
+    function donateViaAgent(
+        address _donor,
+        address _mosque,
+        uint256 _projectId,
+        string memory _fiatProofHash // Hash of BaridiMob receipt for audit trail
+    ) 
+        external 
+        payable 
+        onlyRole(AGENT_ROLE) 
+        whenNotPaused 
+        mosqueExists(_mosque) 
+    {
+        require(msg.value > 0, "Must send ETH equivalent");
+        require(mosques[_mosque].isVerified, "Mosque not verified");
+        require(_donor != address(0), "Invalid donor address");
+        
+        // Update state
+        projectBalances[_projectId] += msg.value;
+        mosques[_mosque].totalReceived += msg.value;
+        
+        // Record donation under the original donor's address (attribution)
+        projectDonations[_projectId].push(Donation({
+            donor: _donor,
+            amount: msg.value,
+            timestamp: block.timestamp,
+            projectId: _projectId,
+            isFiatBridged: true
+        }));
+        
+        emit DonationReceived(
+            _donor,
+            _mosque,
+            msg.value,
+            _projectId,
+            block.timestamp,
+            true
+        );
+    }
+    
+    // ============================================
+    // WITHDRAWAL FUNCTIONS - THE ALGERIAN CASH-OUT
+    // ============================================
+    
+    /**
+     * @notice Mosque requests to withdraw funds to their CCP account
+     * @dev This LOCKS funds but doesn't send them yet (safety mechanism)
+     * 
+     * THEORY - ESCROW PATTERN:
+     * - We lock the funds in the contract to prevent double-spending
+     * - Agent fronts the fiat payment, knowing they'll be reimbursed
+     * - This solves the "who goes first?" problem in trustless systems
+     */
+    function requestWithdrawal(uint256 _projectId, uint256 _amount)
+        external
+        onlyVerifiedMosque
+        nonReentrant // SECURITY: Prevents re-entrancy attacks
+        whenNotPaused
+    {
+        require(_amount > 0, "Amount must be positive");
+        require(projectBalances[_projectId] >= _amount, "Insufficient project balance");
+        
+        // LOCK the funds (reduce available balance)
+        projectBalances[_projectId] -= _amount;
+        
+        // Create withdrawal request
+        uint256 withdrawalId = nextWithdrawalId++;
+        withdrawals[withdrawalId] = WithdrawalRequest({
+            id: withdrawalId,
+            mosqueWallet: msg.sender,
+            amount: _amount,
+            requestTime: block.timestamp,
+            confirmationTime: 0,
+            fiatProofHash: "",
+            status: WithdrawalStatus.Pending
+        });
+        
+        // CRITICAL EVENT: Agent monitoring systems listen for this
+        emit WithdrawalRequested(withdrawalId, msg.sender, _amount, block.timestamp);
+    }
+    
+    /**
+     * @notice Agent confirms they sent DZD to the mosque's CCP account
+     * @dev Agent uploads cryptographic proof (hash of transaction receipt)
+     * 
+     * THEORY - CRYPTOGRAPHIC COMMITMENT:
+     * - The proof hash is a Keccak-256 digest of the fiat transfer receipt
+     * - If dispute arises, agent can reveal the original receipt to prove they paid
+     * - Hashing ensures data integrity; any tampering changes the hash
+     */
+    function confirmFiatTransfer(uint256 _withdrawalId, string memory _proofHash)
+        external
+        onlyRole(AGENT_ROLE)
+        nonReentrant
+    {
+        WithdrawalRequest storage withdrawal = withdrawals[_withdrawalId];
+        require(withdrawal.status == WithdrawalStatus.Pending, "Invalid status");
+        require(bytes(_proofHash).length > 0, "Proof hash required");
+        
+        withdrawal.status = WithdrawalStatus.AgentConfirmed;
+        withdrawal.confirmationTime = block.timestamp;
+        withdrawal.fiatProofHash = _proofHash;
+        
+        // Lock funds for this agent (they fronted the money)
+        agentLockedFunds[msg.sender] += withdrawal.amount;
+        
+        emit FiatTransferConfirmed(_withdrawalId, msg.sender, _proofHash, block.timestamp);
+    }
+    
+    /**
+     * @notice Finalize withdrawal and reimburse agent
+     * @dev Can only be called after DISPUTE_WINDOW passes
+     * 
+     * THEORY - TIME-LOCKS (Chapter 4):
+     * - block.timestamp is the Unix timestamp of the current block
+     * - We enforce a 24-hour delay using require(block.timestamp > deadline)
+     * - This gives mosque time to dispute if they didn't receive fiat
+     * 
+     * SECURITY - CHECKS-EFFECTS-INTERACTIONS:
+     * 1. Checks: Verify all conditions (time passed, status correct)
+     * 2. Effects: Update state variables first
+     * 3. Interactions: External call (sending ETH) comes LAST to prevent re-entrancy
+     */
+    function finalizeWithdrawal(uint256 _withdrawalId)
+        external
+        nonReentrant
+    {
+        WithdrawalRequest storage withdrawal = withdrawals[_withdrawalId];
+        require(withdrawal.status == WithdrawalStatus.AgentConfirmed, "Not confirmed");
+        require(
+            block.timestamp >= withdrawal.confirmationTime + DISPUTE_WINDOW,
+            "Dispute window not passed"
+        );
+        
+        // Calculate agent fee (2% for providing liquidity service)
+        uint256 fee = (withdrawal.amount * AGENT_FEE_BPS) / 10000;
+        uint256 agentReimbursement = withdrawal.amount + fee;
+        
+        // Find the agent (in production, track agent per withdrawal)
+        address agent = msg.sender; // Simplified; in practice, store agent address in struct
+        
+        // EFFECTS: Update state before sending money
+        withdrawal.status = WithdrawalStatus.Finalized;
+        agentLockedFunds[agent] -= withdrawal.amount;
+        mosques[withdrawal.mosqueWallet].totalWithdrawn += withdrawal.amount;
+        
+        // INTERACTIONS: Send ETH to agent (reimbursement)
+        (bool success, ) = agent.call{value: agentReimbursement}("");
+        require(success, "Transfer to agent failed");
+        
+        emit WithdrawalFinalized(_withdrawalId, agent, agentReimbursement);
+    }
+    
+    /**
+     * @notice Mosque disputes a withdrawal if they didn't receive fiat
+     * @dev Must be called BEFORE finalization
+     * THEORY - DISPUTE RESOLUTION:
+     * - If mosque doesn't receive fiat, they can flag it
+     * - Disputed withdrawals require ADMIN arbitration with off-chain evidence
+     * - Admin checks both parties' bank statements and agent's proof hash
+     */
+    function disputeWithdrawal(uint256 _withdrawalId, string memory _reason)
+        external
+        onlyVerifiedMosque
+    {
+        WithdrawalRequest storage withdrawal = withdrawals[_withdrawalId];
+        require(withdrawal.mosqueWallet == msg.sender, "Not your withdrawal");
+        require(withdrawal.status == WithdrawalStatus.AgentConfirmed, "Cannot dispute");
+        require(
+            block.timestamp < withdrawal.confirmationTime + DISPUTE_WINDOW,
+            "Dispute window expired"
+        );
+        
+        withdrawal.status = WithdrawalStatus.Disputed;
+        
+        emit WithdrawalDisputed(_withdrawalId, msg.sender, _reason);
+    }
+    
+    /**
+     * @notice Admin resolves disputed withdrawal
+     * @dev Admin investigates off-chain and decides who is telling the truth
+     */
+    function resolveDispute(uint256 _withdrawalId, bool _favorMosque)
+        external
+        onlyRole(ADMIN_ROLE)
+        nonReentrant
+    {
+        WithdrawalRequest storage withdrawal = withdrawals[_withdrawalId];
+        require(withdrawal.status == WithdrawalStatus.Disputed, "Not disputed");
+        
+        if (_favorMosque) {
+            // Mosque was right; agent lied. Refund to project, penalize agent
+            projectBalances[0] += withdrawal.amount; // Return to general fund
+            // In production: slash agent's stake/reputation
+        } else {
+            // Agent was right; mosque lied. Reimburse agent
+            withdrawal.status = WithdrawalStatus.AgentConfirmed;
+            // Allow immediate finalization
+            withdrawal.confirmationTime = block.timestamp - DISPUTE_WINDOW;
+        }
+    }
+    
+    // ============================================
+    // AGENT MANAGEMENT
+    // ============================================
+    
+    function addAgent(address _agent) external onlyRole(ADMIN_ROLE) {
+        grantRole(AGENT_ROLE, _agent);
+    }
+    
+    function removeAgent(address _agent) external onlyRole(ADMIN_ROLE) {
+        revokeRole(AGENT_ROLE, _agent);
+    }
+    
+    // ============================================
+    // VIEW FUNCTIONS - READ-ONLY (NO GAS COST)
+    // ============================================
+    // THEORY: View functions don't modify state, so they're free to call
+    // They allow off-chain applications to query blockchain data
+    
+    function getMosqueProfile(address _mosque) 
+        external 
+        view 
+        returns (MosqueProfile memory) 
+    {
+        return mosques[_mosque];
+    }
+    
+    function getProjectBalance(uint256 _projectId) external view returns (uint256) {
+        return projectBalances[_projectId];
+    }
+    
+    function getProjectDonations(uint256 _projectId) 
+        external 
+        view 
+        returns (Donation[] memory) 
+    {
+        return projectDonations[_projectId];
+    }
+    
+    function getWithdrawal(uint256 _withdrawalId) 
+        external 
+        view 
+        returns (WithdrawalRequest memory) 
+    {
+        return withdrawals[_withdrawalId];
+    }
+    
+    // ============================================
+    // EMERGENCY FUNCTIONS
+    // ============================================
+    
+    function pause() external onlyRole(ADMIN_ROLE) {
+        _pause();
+    }
+    
+    function unpause() external onlyRole(ADMIN_ROLE) {
+        _unpause();
+    }
+    
+    // THEORY: Fallback/receive allow contract to accept ETH sent without calling a function
+    receive() external payable {}
+    fallback() external payable {}
+}
